@@ -1,204 +1,268 @@
-# QLoRA fine-tuning → evaluation → release gate → quantized vLLM serving
+# VerdictLM : QLoRA Fine-Tuning, Quantization and Gated Serving Pipeline
 
-A reproducible, single-GPU project that fine-tunes **Qwen2.5-1.5B-Instruct** with **QLoRA** for
-grounded question answering (SQuAD v1.1), evaluates the base / fine-tuned / quantized models on the
-same held-out set, **blocks or approves a release** with a fail-closed policy gate, and serves the
-approved **W4A16** checkpoint locally with **vLLM**.
+**VerdictLM** is a reproducible, single-GPU LLMOps pipeline that fine-tunes **Qwen2.5-1.5B-Instruct** with **NF4 QLoRA** for grounded extractive question answering (SQuAD v1.1), compiles a **GPTQ W4A16** (`compressed-tensors`) serving artifact, benchmarks and evaluates base / fine-tuned / quantized variants on an identical held-out evaluation contract, and enforces a **fail-closed cryptographic release gate** before atomic promotion to a **vLLM** serving slot.
 
-## Status: what has and has not been executed
+> **Engineering Focus:** Designed around production ML systems reliability—exact assistant-turn loss masking without silent answer truncation, MinHash/LSH leakage-free dataset splitting, hardware-enforced precision semantics on Turing (`sm_75`) vs. Ampere+ (`sm_80+`), paired bootstrap statistical policy calibration, and SHA-256 artifact lineage verification end to end.
 
-| Stage | Executed? | Where / evidence |
-|---|---|---|
-| Data pipeline (validate, normalize, dedup, grouped split, manifest) | ✅ synthetic fixture (CPU tests) and real SQuAD (Colab T4 smoke run) | `tests/test_prepare_data.py`, smoke manifest |
-| Chat templating + assistant-only loss masking + truncation policy | ✅ tiny tokenizer (CPU) and Qwen2.5 (smoke run: 0 of 320 examples dropped) | `tests/test_dataset.py`, `training_metadata.json` |
-| QLoRA training with NF4 on a GPU | ✅ full profile: 20,000 examples, 2 epochs / 2,500 steps, Colab T4, FP16 | [Full-run evidence](evidence/full-20261031/) |
-| `train.py` → resume → `merge_adapter.py` → `evaluate` → `compare` | ✅ full GPU run resumed from checkpoint 2250 and completed | [Full-run evidence](evidence/full-20261031/) |
-| llm-compressor W4A16 quantization → vLLM serving → endpoint eval + bench | ✅ smoke and full runs; full candidate evaluated on 1,000 questions | [Measured results](#measured-results) |
-| Release gate + promotion/rollback | ✅ full gate **PASS** and local promotion; smoke gate **FAIL**; rollback covered by CPU tests | [Full-run evidence](evidence/full-20261031/), `tests/test_release_gate.py` |
-| Full-profile training and promotion of a real artifact | ✅ completed 2026-10-31 | [Full-run evidence](evidence/full-20261031/) |
-| Policy calibration from measured results | ✅ `configs/release_policy.yaml` calibrated on the full run; the original illustrative policy is `tests/fixtures/example_release_policy.yaml` | [Policy calibration](#policy-calibration) |
-| Serving the promoted artifact on a *persistent* on-prem GPU server | ❌ Colab runtimes are ephemeral; the artifact must be restored and re-gated on the target server | [Deploying](#deploying-the-approved-artifact) |
+---
 
-The smoke run is a pipeline validation, not a model result: 20 steps on 256 examples, scored on 64
-held-out questions. Numbers from it are reported below with that caveat. The completed full run uses
-1,000 held-out questions and is reported separately.
+## Table of Contents
 
-## Task and architecture
+- [System Architecture](#system-architecture)
+- [Artifact Lineage & Fail-Closed Provenance](#artifact-lineage--fail-closed-provenance)
+- [Core ML & Systems Design Decisions](#core-ml--systems-design-decisions)
+- [Execution Status & Verified Scope](#execution-status--verified-scope)
+- [Measured Results (NVIDIA Tesla T4)](#measured-results-nvidia-tesla-t4)
+- [Release Policy Calibration](#release-policy-calibration)
+- [Environment Setup & Execution](#environment-setup--execution)
+- [Stage-by-Stage CLI Reference](#stage-by-stage-cli-reference)
+- [Deploying the Approved Artifact](#deploying-the-approved-artifact)
+- [Testing, CI & Known Limitations](#testing-ci--known-limitations)
+- [Repository Layout](#repository-layout)
 
-**Task.** Grounded extractive QA: given a Wikipedia paragraph and a question, answer with the shortest
-span from the paragraph. Dataset: [`rajpurkar/squad`](https://huggingface.co/datasets/rajpurkar/squad)
-(SQuAD v1.1, config `plain_text`, Hub revision `7b6d24c440a36b6815f21b70d25016731768db1f`,
-licence CC BY-SA 4.0; 87,599 train / 10,570 validation records with fields `id, title, context,
-question, answers{text[], answer_start[]}`). Metrics: SQuAD-normalized exact match and token F1, best
-over all reference answers.
+---
 
-**Model.** `Qwen/Qwen2.5-1.5B-Instruct` (Apache-2.0), pinned to Hub revision
-`989aa7980e4cf806f80c7fef2b1adb7bc71aa306`. Inspection found no incompatibility with the task, so the
-original default is retained.
+## System Architecture
 
+VerdictLM separates **data curation**, **QLoRA training/merging**, **post-training quantization**, **serving**, **evaluation/telemetry**, and **release gating/promotion** into independent, manifest-linked stages across two isolated GPU virtual environments.
+
+```mermaid
+flowchart TB
+    subgraph S1["1. Data Curation & Leakage Control"]
+        D0["SQuAD v1.1 (HF Hub pinned rev / Local JSON)"]
+        D1["validate_record + NFKC & whitespace norm"]
+        D2["Exact dedup + Token-Jaccard question dedup (>=0.9)"]
+        D3["MinHash/LSH 3-gram context clusters (>=0.8) + Union-Find"]
+        D4["Grouped disjoint splits + contamination_report"]
+        D5["data/squad_qa/: train, val, test, calibration, manifest.json"]
+        D0 --> D1 --> D2 --> D3 --> D4 --> D5
+    end
+
+    subgraph S2["2. QLoRA Training & Adapter Export (.venv-train)"]
+        T1["scripts/train.py (transformers.Trainer + PEFT)"]
+        T2["NF4 double-quant base + LoRA r=32/a=64 + FP16 on T4"]
+        T3["Exact assistant-only loss mask (IGNORE_INDEX = -100)"]
+        T4["artifacts/qlora-adapter/ + training_metadata.json + manifest"]
+        M1["scripts/merge_adapter.py -> FP16 merge_and_unload"]
+        M2["artifacts/merged-full/ (parent = adapter artifact_id)"]
+        D5 -->|train & validation| T1 --> T2 --> T3 --> T4 --> M1 --> M2
+    end
+
+    subgraph S3["3. Quantization & Isolated Serving"]
+        Q1["scripts/quantize_w4a16.py (llm-compressor GPTQ W4A16)"]
+        Q2["artifacts/quantized-w4a16-full/ (compressed-tensors)"]
+        V1["scripts/serve_vllm.sh (.venv-serve: vLLM OpenAI API)"]
+        V2["--served-model-name <artifact_id> + serve_status.json"]
+        D5 -->|calibration.jsonl| Q1
+        M2 --> Q1 --> Q2 --> V1 --> V2
+    end
+
+    subgraph S4["4. Evaluation & Streaming Telemetry"]
+        E1["qlora_vllm.evaluate (HFBackend: base & merged)"]
+        E2["qlora_vllm.evaluate (OpenAIBackend: quantized vLLM)"]
+        E3["qlora_vllm.bench (streaming TTFT, p50/p95/p99, tok/s, VRAM)"]
+        E4["qlora_vllm.evaluate compare (10k paired bootstrap 95% CIs)"]
+        D5 -->|test.jsonl| E1
+        D5 -->|test.jsonl| E2
+        D5 -->|test.jsonl| E3
+        M2 --> E1
+        V2 --> E2
+        V2 --> E3
+        E1 --> E4
+        E2 --> E4
+    end
+
+    subgraph S5["5. Fail-Closed Release Gate & Atomic Promotion"]
+        G1["qlora_vllm.release_gate + configs/release_policy.yaml"]
+        G2["release_decision.json (PASS / FAIL)"]
+        P1["qlora_vllm.promote (verify weights -> deploy/approved/current)"]
+        P2["Rollback slots (previous-*) + history.json"]
+        E1 -->|finetuned results| G1
+        E2 -->|candidate results| G1
+        E3 -->|bench.json| G1
+        Q2 -->|--verify-weights| G1
+        G1 --> G2 --> P1 --> P2
+    end
 ```
-SQuAD (HF Hub, pinned revision)
-   │  python -m qlora_vllm.prepare_data            validate → NFKC/whitespace normalize → exact + near dedup
-   ▼                                              → title/near-dup-context grouped split → contamination check
-data/squad_qa/{train,validation,test,calibration}.jsonl + manifest.json (hashes, rejections, checks)
-   │  scripts/train.py --config configs/qlora.yaml  NF4 base + LoRA, assistant-only loss, fp16 on T4
-   ▼
-artifacts/qlora-adapter/   (adapter + training_metadata.json + artifact_manifest.json)
-   │  scripts/merge_adapter.py
-   ▼
-artifacts/merged-*/        (fp16 merged model + manifest, parent = adapter id)
-   │  scripts/quantize_w4a16.py   llm-compressor GPTQ W4A16, calibration = train subset
-   ▼
-artifacts/quantized-w4a16-*/   (compressed-tensors checkpoint + manifest, parent = merged id)
-   │  scripts/serve_vllm.sh start <dir>   vLLM, --served-model-name <artifact_id>
-   ▼
-candidate endpoint ──► evaluate (openai backend) + bench ──► release_gate ──► promote ──► deploy/approved/current
-                                                                   ▲
-base + fine-tuned evaluated with the HF backend on the same test.jsonl / prompts / decoding ┘
+
+---
+
+## Artifact Lineage & Fail-Closed Provenance
+
+Every artifact directory writes an `artifact_manifest.json` whose `artifact_id` is a deterministic SHA-256 digest over its sorted weight and configuration files (`.safetensors`, `.bin`, `.gguf`, `.pt`, `config.json`, `adapter_config.json`, `generation_config.json`, `quantization_config.json`), explicitly excluding ephemeral `checkpoint-*` and `previous-*` directories.
+
+```mermaid
+flowchart LR
+    DS["dataset_hash\n(SHA-256 of train, val, test)"] --> AD["lora_adapter\nartifact_id: 58df96b1..."]
+    AD -->|parent_artifact_id| MG["merged_model\nartifact_id: 814ca85e..."]
+    MG -->|parent_artifact_id| QT["quantized_w4a16\nartifact_id: 69c8ef53..."]
+    QT -->|--served-model-name| EP["vLLM Endpoint\nidentity_verified = true"]
+    EP --> EV["results.json + bench.json\n(eval_config_hash, test_sha256)"]
+    MG --> FT["finetuned/results.json\n(eval_config_hash, test_sha256)"]
+    EV --> RG{"release_gate\nFail-Closed Checks"}
+    FT --> RG
+    QT -->|--verify-weights| RG
+    RG -->|PASS & age <= 72h| PR["deploy/approved/current\n(re-hashed post-copy)"]
 ```
 
-Every model directory carries an `artifact_manifest.json` whose `artifact_id` is a SHA-256 over its
-weights and configs, plus its parent artifact id. Reports reference these ids, the test-file hash and an
-`eval_config_hash`; the gate and the promotion command refuse anything that does not line up.
+The release gate (`qlora_vllm.release_gate`) and promoter (`qlora_vllm.promote`) enforce strict provenance invariants and fail closed (`exit 1`) on any violation:
+1. **Content Integrity (`--verify-weights`)**: Re-hashes candidate weights on disk to detect silent file corruption or substitution.
+2. **Endpoint Identity Binding**: Confirms `served_model_id == artifact_id` (`identity_verified: true`) on both evaluation and benchmark reports.
+3. **Parent Lineage Verification**: Confirms `candidate_manifest.parent_artifact_id == finetuned_report.model.artifact_id`, preventing comparisons against an unrelated unquantized reference.
+4. **Evaluation Contract Comparability**: Confirms identical `dataset.sha256` and `eval_config_hash` (decoding parameters, `max_new_tokens`, `seed`, `n_examples`, and `SYSTEM_PROMPT` SHA-256) across candidate, fine-tuned, and baseline reports.
+5. **Temporal Freshness & Causal Ordering**: Rejects reports older than `max_report_age_hours` (72 h), dated in the future, or predating the candidate artifact's `created_at` timestamp.
 
-## What existed and what was added
+---
 
-The original repository was a small starter: `scripts/train.py` (TRL `SFTTrainer`), `merge_adapter.py`,
-`quantize_gguf.py`, a YAML config loader, a two-function `dataset.py` and one trivial test.
+## Core ML & Systems Design Decisions
 
-Checked against the current libraries (Transformers 5.22 / TRL 1.17 / PEFT 0.21 / bitsandbytes 0.50 were the latest on
-PyPI as of this change), the training script no longer ran:
+### 1. Exact Assistant-Only Loss Masking (`transformers.Trainer` over TRL `SFTTrainer`)
+* **Why TRL was replaced**: Testing against current PyPI releases (`transformers==5.19.0–5.22.1`, `trl 1.17`) showed breaking API drift in TRL (`SFTTrainer(dataset_text_field=..., max_seq_length=...)` removed; `TrainingArguments(warmup_ratio=...)` deprecated in favor of float `warmup_steps`; `torch_dtype` renamed to `dtype`). More critically, TRL's `assistant_only_loss` relies on `{% generation %}` Jinja markers absent from Qwen2.5's chat template, and TRL's default right-truncation silently strips supervised answer tokens on long contexts.
+* **Implementation (`src/qlora_vllm/dataset.py`)**: `encode_example()` renders the prompt prefix (`add_generation_prompt=True`) separately from the full conversation, verifies prefix invariant preservation, tokenizes prompt and completion independently, and masks prompt tokens with `IGNORE_INDEX = -100`. Sequences exceeding `max_seq_length` (1024) are never truncated—they obey `on_too_long: drop | error` and are logged in `training_metadata.json` (`0` of 20,000 train / 1,000 val examples dropped; max encoded length was 721 tokens).
 
-* `SFTTrainer(dataset_text_field=..., max_seq_length=...)` — both kwargs were removed from TRL's trainer
-  (they moved to `SFTConfig.max_length`).
-* `TrainingArguments(warmup_ratio=...)` — removed in Transformers 5 (`warmup_steps` now accepts a ratio).
-* `from_pretrained(torch_dtype=...)` — renamed to `dtype` in Transformers 5.
-* The config assumed `bf16: true`, which a T4 cannot do.
+### 2. Leakage-Free Grouped Splitting with MinHash/LSH (`src/qlora_vllm/prepare_data.py`)
+* **Validation & Normalization**: Every record requires non-empty `id/title/context/question`, valid `answer_start` character offsets, Unicode NFKC + whitespace normalization, and post-normalization substring re-verification of all reference answers.
+* **Deduplication & Clustering**: Rejects exact normalized `(context, question)` duplicates and near-duplicate questions within the same context (token Jaccard $\ge 0.9$). Near-duplicate contexts are clustered via a 64-permutation, 16-band MinHash/LSH index over word 3-grams (Jaccard $\ge 0.8$) and merged with Wikipedia article titles using `UnionFind`.
+* **Leakage Prevention**: `grouped_take()` assigns whole groups to splits, caps per-group samples at $\lceil \text{size} / \text{min\_groups} \rceil$ (discarding excess rather than leaking across splits), sources `test` strictly from SQuAD's official validation split after excluding any title/context present in the train pool, samples `calibration.jsonl` strictly from `train`, and aborts if `contamination_report()` detects non-zero overlap across `title`, `context`, `group`, or `dedup_key`.
 
-Changes:
+### 3. Hardware-Aware Precision Guards (`src/qlora_vllm/hardware.py`)
+* **Turing (`sm_75`) BF16 Trap**: `torch.cuda.is_bf16_supported()` returns `True` on an NVIDIA T4 because PyTorch counts software-emulated BF16, which degrades training throughput and causes precision mismatches.
+* **Resolution Policy**: `bf16_supported()` checks `props.major >= 8` (Ampere+) across all visible GPUs. `precision: auto` resolves to `fp16` on T4, `bf16` on Ampere+, and `fp32` on CPU; explicitly requesting `bf16` on unsupported hardware raises a `RuntimeError` instead of silently downgrading.
 
-| Component | Before | Now |
+### 4. Dual-Venv Isolation & W4A16 Quantization (`scripts/quantize_w4a16.py`, `scripts/serve_vllm.sh`)
+* **Quantization Path**: QLoRA NF4 weights are a training-time representation. After merging adapters into FP16 (`scripts/merge_adapter.py`), `quantize_w4a16.py` applies `llmcompressor` `GPTQModifier` (`scheme="W4A16"`, `targets="Linear"`, `ignore=["lm_head"]`) calibrated on `calibration.jsonl` to emit a native `compressed-tensors` checkpoint supported by vLLM on Turing GPUs (where FP8 is unsupported).
+* **Dependency Isolation**: `vllm==0.32.0` pins `compressed-tensors==0.17.0` while `llmcompressor==0.15.0` pins `compressed-tensors==0.20.1`. Both share `torch==2.13.0`, allowing clean separation into `.venv-train` (`requirements-gpu-train.txt`) and `.venv-serve` (`requirements-gpu-serve.txt`) orchestrated seamlessly by `scripts/run_gpu_pipeline.sh`. (An unverified `scripts/quantize_gguf.py` helper is retained outside the gated path for llama.cpp/Ollama targets.)
+
+---
+
+## Execution Status & Verified Scope
+
+| Stage | Executed? | Evidence / Verification Scope |
 |---|---|---|
-| Training | TRL SFTTrainer, full-sequence loss, silent truncation | `transformers.Trainer` + PEFT with explicit assistant-only labels, `drop`/`error` policy for over-long examples, hardware-aware precision, metadata + manifest, resume via `--resume` |
-| Data | `cp data/sample.jsonl data/train.jsonl` | `qlora_vllm.prepare_data` (SQuAD → chat JSONL, dedup, grouped splits, manifest) |
-| Evaluation | none | `qlora_vllm.evaluate` (HF + OpenAI-compatible backends, per-example scores, bootstrap CIs), `qlora_vllm.bench` |
-| Release gate | none | `qlora_vllm.release_gate` + `configs/release_policy.yaml`, `qlora_vllm.promote` with rollback |
-| Quantization | GGUF helper only | `scripts/quantize_w4a16.py` (llm-compressor → compressed-tensors, served by vLLM); GGUF helper kept as an unverified alternative for llama.cpp/Ollama |
-| Serving | documented `vllm serve` | `scripts/serve_vllm.sh` (artifact-id model name, health wait, load-time record), `scripts/smoke_test_api.py` |
-| Tests/CI | 1 test | 37 CPU tests, `ci.yml`; manual self-hosted `gpu-pipeline.yml` |
+| Data pipeline (validate, normalize, dedup, MinHash/LSH grouped split, manifest) | ✅ | CPU tests (`tests/test_prepare_data.py`) + real SQuAD (`smoke` and `full` manifests) |
+| Chat templating + assistant-only loss masking + truncation policy | ✅ | CPU tests (`tests/test_dataset.py`) + Qwen2.5 full run (0 dropped of 20k train / 1k val) |
+| QLoRA NF4 training + checkpoint resume + FP16 adapter merge | ✅ | Full Colab T4 run (20k examples, 2 epochs / 2,500 steps, resumed from `checkpoint-2250`) |
+| `llm-compressor` GPTQ W4A16 quantization + vLLM serving + API smoke & bench | ✅ | Smoke (`n=64`, 32 bench reqs) & full (`n=1,000`, 128 bench reqs) on Colab T4 |
+| Release gate + local promotion / rollback | ✅ | Full gate **PASS** & local promotion (`evidence/full-20261031/`); rollback tested on CPU (`tests/test_release_gate.py`) |
+| Policy calibration on empirical CI widths | ✅ | `configs/release_policy.yaml` calibrated from full-run measurements; original fixture in `tests/fixtures/example_release_policy.yaml` |
+| Persistent on-prem GPU server deployment | ❌ | Colab runtimes are ephemeral; requires restoring Drive backup and re-gating on target host |
 
-Why `Trainer` instead of TRL: TRL's `assistant_only_loss` requires `{% generation %}` markers in the chat
-template, which Qwen2.5's template does not have, and TRL truncates over-long sequences from the right,
-which would delete the supervised answer. Doing the tokenization in ~40 lines (`dataset.encode_example`)
-makes the mask exact and testable, and removes a fast-moving dependency.
+---
 
-## Setup
+## Measured Results (NVIDIA Tesla T4)
 
-CPU (tests, data tooling, gate):
+### Full Profile (`2026-10-31`, Tesla T4 15 GB, FP16 compute)
+* **Dataset**: `20,000` train / `1,000` validation / `1,000` test / `256` calibration (`dataset_hash` `5189d836…`, test SHA-256 `0082f81f8031…`, `eval_config_hash` `d604cdf59b1f…`).
+* **Training**: `Qwen/Qwen2.5-1.5B-Instruct` (`989aa798…`), 2 epochs (`2,500` steps, effective batch 16), resumed cleanly from `checkpoint-2250` (epoch 1.8 → 2.0; resumed invocation `1,597 s`). Final train loss `0.078`; eval loss reached `~0.20` at epoch 0.6–1.0 and ended at `0.215` (indicating mild second-epoch overfitting; a 1-epoch schedule is a strong follow-up).
+* **Quantization & Serving**: GPTQ W4A16 quantization took `201 s`; vLLM became healthy at `/health` in `170.2 s` and passed `smoke_test_api.py`.
 
+| Variant | Inference Backend | Exact Match | Token F1 | Empty Rate | Error Rate | Artifact ID (Prefix) |
+|---|---|---|---|---|---|---|
+| Base `Qwen2.5-1.5B-Instruct` | HF (`transformers.generate`) | `0.7010` | `0.8059` | `0.0000` | `0.0000` | `884234f92902` |
+| Fine-Tuned (Merged FP16) | HF (`transformers.generate`) | `0.8440` | `0.9191` | `0.0000` | `0.0000` | `814ca85ec752` |
+| Quantized W4A16 (`compressed-tensors`) | vLLM (`OpenAIBackend`) | `0.8340` | `0.9134` | `0.0000` | `0.0000` | `69c8ef53799b` |
+
+#### Paired Bootstrap Confidence Intervals (`n = 1,000`, `10,000` resamples, 95% CI)
+
+| Comparison | EM Difference [95% CI] | F1 Difference [95% CI] |
+|---|---|---|
+| `finetuned − base` | **`+0.1430`** `[+0.1140, +0.1730]` | **`+0.1132`** `[+0.0909, +0.1358]` |
+| `quantized − finetuned` | `−0.0100` `[−0.0220, +0.0020]` | `−0.0057` `[−0.0148, +0.0033]` |
+
+#### Streaming Endpoint Benchmark (`128` requests, concurrency `4`, `8` warm-up, `max_tokens=48`)
+
+| Metric | Full-Run Measurement |
+|---|---|
+| Completed / Failed | `128 / 0` (`0.0%` error rate) |
+| Aggregate Throughput | `40.06 req/s` · `254.15 output tok/s` |
+| Request Latency (`p50 / p95 / p99`) | `0.0794 / 0.2246 / 0.2927 s` |
+| Time to First Token (`p50 / p95 / p99`) | `0.0433 / 0.0807 / 0.1045 s` |
+
+The run passed the illustrative first-release gate (**20 passed, 2 skipped baseline checks, 0 failed**) and promoted `69c8ef53799b06c76ae18ba84c6f3a1f54098d0db43633e87ed09c84a5423709` locally. See [`evidence/full-20261031/`](evidence/full-20261031/) for the complete committed reports and `SHA256SUMS`.
+
+<details>
+<summary><strong>Smoke Profile Results (Pipeline Validation, n = 64, 20 optimizer steps)</strong></summary>
+
+* **Scope**: `256` train / `64` val / `64` test / `32` calibration (`dataset_hash` `53f7cd97…`), `max_steps: 20`, effective batch 4. *(Predated the `hardware.py` Turing BF16 fix and the `ceil(size / 8)` group-spread cap; both fixes were applied prior to the full run.)*
+* **Scores**: Base EM `0.6875` / F1 `0.7529` (`884234f9…`) → Fine-tuned EM `0.8125` / F1 `0.8641` (`b5d6ecf3…`) → Quantized W4A16 EM `0.7344` / F1 `0.8523` (`ff473c1c…`).
+* **Paired Bootstrap (`n = 64`)**: `finetuned − base` EM `+0.125` `[+0.047, +0.219]`, F1 `+0.111` `[+0.047, +0.187]`; `quantized − finetuned` EM `−0.078` `[−0.188, +0.016]`, F1 `−0.012` `[−0.067, +0.047]`.
+* **Timings & Bench (`32` reqs, concurrency `4`)**: Train `174 s`, quantize `79 s`, vLLM startup `168 s`, latency p50/p95/p99 `0.073/0.227/0.348 s`, TTFT p50/p95 `0.044/0.060 s`, `41.2 req/s`, `272.7 output tok/s`.
+* **Gate Outcome**: Correctly **FAIL**ed (`exact_match_quantization_degradation` observed `0.078 > 0.03` on 64 questions; all 20 other checks passed), blocking promotion.
+
+</details>
+
+---
+
+## Release Policy Calibration
+
+[`configs/release_policy.yaml`](configs/release_policy.yaml) (`squad-qwen2.5-1.5b-t4-v1`) is calibrated directly from the full-run measurements and paired bootstrap uncertainty at $n = 1{,}000$:
+
+| Dimension | Threshold | Calibration Rationale |
+|---|---|---|
+| **Quality Floors** | `min_f1: 0.85`, `min_exact_match: 0.75` | Base model score (`0.806` F1 / `0.701` EM) + `0.05` minimum fine-tuning gain |
+| **Baseline Regression** | `max_f1_regression: 0.02`, `max_em_regression: 0.03` | $\approx 1\times$ bootstrap 95% CI half-width at $n=1{,}000$ |
+| **Quantization Loss** | `max_f1_degradation: 0.015`, `max_em_degradation: 0.025` | $\approx 2\times$ observed W4A16 cost (`-0.006` F1 / `-0.010` EM); flags broken calibration |
+| **Reliability** | `max_empty_rate: 0.01`, `max_error_rate: 0.005` | Observed `0.0` across runs; catches template or runtime regressions |
+| **Serving SLA** | `p95_lat <= 0.5 s`, `p95_ttft <= 0.2 s`, `>= 120 tok/s`, `min_req: 128` | $\approx 2\times$ measured p95 latency (`0.22 s`, `0.08 s`) and $\frac{1}{2}\times$ measured throughput (`254 tok/s`) |
+| **Evidence & Governance** | `max_report_age_hours: 72`, `allow_missing_baseline: false`, `require_identity_verified: true` | Requires approved baseline comparison, verified endpoint model ID, and fresh evidence |
+
+*(Re-calibrate thresholds whenever the base model, dataset, or test-set size changes. `tests/test_release_gate.py` validates that this policy accepts the measured full-run candidate and rejects base-level scores, 3-point quantization loss, and halved throughput.)*
+
+---
+
+## Environment Setup & Execution
+
+### CPU Development & Testing
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install --index-url https://download.pytorch.org/whl/cpu torch==2.13.0
 pip install -r requirements-cpu.txt && pip install -e .
-pytest -q            # 37 tests, ~40-90 s on 2 CPU cores
+pytest -q            # 37 CPU tests (~40-90 s on 2 cores)
 ruff check src scripts tests
 ```
 
-### GPU setup and execution
-
-Hardware: one NVIDIA GPU with ≥ 15 GB VRAM (the configs target a **T4**, compute capability 7.5,
-**FP16** — BF16 is neither available nor assumed), ~40 GB free disk, an NVIDIA driver compatible with the
-CUDA runtime of the pinned wheels, outbound access to huggingface.co and PyPI.
-
-Two virtualenvs are required because vLLM 0.32.0 pins `compressed-tensors==0.17.0` while
-llm-compressor 0.15.0 pins `compressed-tensors==0.20.1`:
+### Single-GPU Training & Serving Setup
+Requires one NVIDIA GPU with $\ge 15\text{ GB}$ VRAM (e.g., T4 `sm_75`), $\sim 40\text{ GB}$ free disk, compatible CUDA driver, and Hugging Face / PyPI access. Two virtualenvs isolate `llmcompressor` from `vllm`:
 
 ```bash
 python -m venv .venv-train && .venv-train/bin/pip install -r requirements-gpu-train.txt -e .
 python -m venv .venv-serve && .venv-serve/bin/pip install -r requirements-gpu-serve.txt -e .
+
+# End-to-end idempotent orchestration (delete an output directory to redo that stage):
+scripts/run_gpu_pipeline.sh smoke     # ~20 optimizer steps on 256 examples (pipeline check)
+scripts/run_gpu_pipeline.sh full      # 20k examples x 2 epochs (~2,500 steps)
 ```
 
-Run everything (smoke first — ~20 optimizer steps on 256 examples, validates the whole path):
+---
 
+## Stage-by-Stage CLI Reference
+
+### 1. Dataset Preparation
 ```bash
-scripts/run_gpu_pipeline.sh smoke
-scripts/run_gpu_pipeline.sh full      # 20k examples × 2 epochs: several hours on a T4
-```
-
-The script is idempotent per step (delete a step's output directory to redo it) and runs, in order,
-the commands below.
-
-## Step-by-step commands
-
-### 1. Dataset preparation
-
-```bash
-python -m qlora_vllm.prepare_data --source hf --out data/squad_qa --profile full    # or --profile smoke
-# offline alternative with the official JSON files:
+python -m qlora_vllm.prepare_data --source hf --out data/squad_qa --profile full
+# Offline local JSON alternative:
 python -m qlora_vllm.prepare_data --source local --train-json train-v1.1.json --test-json dev-v1.1.json --out data/squad_qa
 ```
 
-Methodology (all recorded in `data/squad_qa/manifest.json`):
-
-* **Validation** – every record needs non-empty `id/title/context/question`, at least one non-empty answer,
-  and each `answer_start` span must match the context. Rejection reasons are counted and listed per id
-  in `rejections.json`.
-* **Normalization** – Unicode NFKC + whitespace collapse applied identically to title, context, question
-  and answers; each normalized answer is re-verified as a substring of the normalized context (otherwise
-  the record is rejected, so no answer is damaged silently). All reference answers are kept.
-* **Deduplication** – exact duplicates on normalized `(context, question)`; near-duplicate questions on
-  the same context (token Jaccard ≥ 0.9) are rejected; near-duplicate contexts (MinHash/LSH, 3-gram
-  Jaccard ≥ 0.8) are *not* dropped but merged into one split group.
-* **Splits** – units are **whole groups** (Wikipedia article title ∪ near-duplicate-context clusters),
-  shuffled with the seed, so no context or article appears in two splits. At most `ceil(size / 8)`
-  records of a group are used (`--min-groups-per-split`), so a split spans several articles; the unused
-  remainder of a group is discarded, never handed to another split. The **test** split comes from
-  SQuAD's official validation split (multiple reference answers per question) after removing any record
-  sharing a title or context with the train pool; **validation** and **train** come from the SQuAD train
-  split. `calibration.jsonl` is a seeded sample of **train** only. The manifest records a contamination
-  check (title / context / group / question-context overlap for every pair of splits) and the command
-  aborts if it fails.
-* Profiles: `smoke` = 256/64/64 (+32 calibration), `full` = 20,000/1,000/1,000 (+256). Sizes are
-  overridable with `--train-size` etc.
-* Output records: `{id, title, context, question, answers[], messages[]}`; `messages` is the chat
-  conversation (system prompt in `qlora_vllm/prompting.py`, user = context + question, assistant = first
-  reference answer). Evaluation reuses the `messages` prompt and scores against all `answers`.
-
-### 2. QLoRA training
-
+### 2. QLoRA Training & Adapter Merging
 ```bash
-python scripts/train.py --config configs/qlora_smoke.yaml      # 20 steps
-python scripts/train.py --config configs/qlora.yaml             # full run
-python scripts/train.py --config configs/qlora.yaml --resume    # continue from the last checkpoint
-```
-
-* NF4 double-quant base (`bitsandbytes`), LoRA r=32/α=64 on all attention and MLP projections, gradient
-  checkpointing (non-reentrant), paged AdamW 32-bit, cosine schedule, seeded (`seed`, `data_seed`,
-  `set_seed`).
-* `precision: auto` → fp16 on a T4, bf16 only where every visible GPU supports it; an explicit `bf16`
-  on unsupported hardware is an error, not a silent downgrade.
-* Loss is computed only on the assistant turn: the prompt is rendered with `add_generation_prompt=True`
-  and tokenized separately from the completion, so the label boundary is exact.
-* `max_seq_length` / `on_too_long`: an example longer than the limit is **dropped and counted**
-  (`drop`) or aborts the run (`error`); it is never truncated. The full run's longest encoded training
-  example was 721 tokens; with `max_seq_length: 1024`, no training or validation examples were dropped.
-  Check `training_metadata.json → encoding` for each run.
-* Outputs: adapter + tokenizer, `checkpoint-N/` dirs, `training_metadata.json` (model + resolved
-  revision, dataset hash, full config, package versions, hardware, encoding stats, metrics, resume
-  source) and `artifact_manifest.json`.
-
-### 3. Merge
-
-```bash
+python scripts/train.py --config configs/qlora.yaml             # full run (or configs/qlora_smoke.yaml)
+python scripts/train.py --config configs/qlora.yaml --resume    # resume from latest checkpoint-*
 python scripts/merge_adapter.py --adapter-dir artifacts/qlora-adapter --output-dir artifacts/merged-full
 ```
 
-Merges into the fp16 base (base model/revision taken from the adapter manifest). Merging an adapter
-trained against NF4 weights into fp16 weights is standard but not bit-identical to the training-time
-model, which is why the merged model is evaluated as its own variant.
+### 3. W4A16 Quantization, vLLM Serving & Benchmarking
+```bash
+python scripts/quantize_w4a16.py --model-dir artifacts/merged-full \
+    --calibration data/squad_qa/calibration.jsonl --output-dir artifacts/quantized-w4a16-full
 
-### 4. Evaluation
+scripts/serve_vllm.sh start artifacts/quantized-w4a16-full 8001
+python scripts/smoke_test_api.py --base-url http://localhost:8001/v1 --candidate-dir artifacts/quantized-w4a16-full
+python -m qlora_vllm.bench --base-url http://localhost:8001/v1 --candidate-dir artifacts/quantized-w4a16-full \
+    --prompts data/squad_qa/test.jsonl --requests 128 --concurrency 4 --warmup 8 --out reports/bench.json
+```
 
+### 4. Evaluation & Paired Bootstrap Comparison
 ```bash
 python -m qlora_vllm.evaluate run --backend hf --variant base --model Qwen/Qwen2.5-1.5B-Instruct \
     --revision 989aa7980e4cf806f80c7fef2b1adb7bc71aa306 --test data/squad_qa/test.jsonl --out reports/base
@@ -206,251 +270,77 @@ python -m qlora_vllm.evaluate run --backend hf --variant finetuned --model artif
     --test data/squad_qa/test.jsonl --out reports/finetuned
 python -m qlora_vllm.evaluate run --backend openai --variant quantized --base-url http://localhost:8001/v1 \
     --candidate-dir artifacts/quantized-w4a16-full --test data/squad_qa/test.jsonl --out reports/quantized
-python -m qlora_vllm.evaluate compare --report base=reports/base/results.json \
-    --report finetuned=reports/finetuned/results.json --report quantized=reports/quantized/results.json --out reports/comparison
-```
 
-Same examples (file sha256 + `--limit` are part of `eval_config_hash`), same prompt messages, greedy
-decoding, `max_new_tokens 48`. Each run writes `predictions.jsonl` (id, prediction, references, EM, F1,
-error, output tokens, latency) and `results.json` (metrics incl. empty-response and error rates, model
-identity, dataset hashes, eval config, timing, hardware, package versions). `compare` refuses reports with
-different test files or eval configs and writes `comparison.md/json` with paired bootstrap 95% CIs
-(10,000 resamples) for `finetuned−base` and `quantized−finetuned`.
-
-Note the engine confound: base/fine-tuned are scored through `transformers.generate`, the quantized
-candidate through vLLM. To remove it, serve the merged fp16 model with `scripts/serve_vllm.sh` and
-evaluate it with `--backend openai` too (`--candidate-dir artifacts/merged-full`).
-
-### 5. Quantization and serving
-
-```bash
-python scripts/quantize_w4a16.py --model-dir artifacts/merged-full \
-    --calibration data/squad_qa/calibration.jsonl --output-dir artifacts/quantized-w4a16-full
-scripts/serve_vllm.sh start artifacts/quantized-w4a16-full 8001        # waits for /health, writes serve_status.json
-python scripts/smoke_test_api.py --base-url http://localhost:8001/v1 --candidate-dir artifacts/quantized-w4a16-full
-python -m qlora_vllm.bench --base-url http://localhost:8001/v1 --candidate-dir artifacts/quantized-w4a16-full \
-    --prompts data/squad_qa/test.jsonl --requests 128 --concurrency 4 --warmup 8 --out reports/bench.json
 scripts/serve_vllm.sh stop artifacts/quantized-w4a16-full
+
+python -m qlora_vllm.evaluate compare \
+    --report base=reports/base/results.json \
+    --report finetuned=reports/finetuned/results.json \
+    --report quantized=reports/quantized/results.json \
+    --out reports/comparison
 ```
+> **Engine Confound Control:** Base and fine-tuned models above use `transformers.generate` while the quantized candidate uses vLLM. To eliminate inference-engine differences in `quantized − finetuned`, serve `artifacts/merged-full` via `scripts/serve_vllm.sh` and evaluate it with `--backend openai` as well.
 
-Route: **llm-compressor GPTQ W4A16 (group 128) → compressed-tensors → vLLM**. vLLM's hardware table
-lists GPTQ/AWQ INT4 and bitsandbytes as supported on Turing (T4) and FP8 as unsupported; llm-compressor
-is the vLLM project's own quantizer, so the checkpoint format is the engine's native one. QLoRA's NF4
-weights are a *training-time* representation and are not exported — the serving checkpoint is produced
-from the merged fp16 model. Calibration uses `calibration.jsonl` (seeded train subset; file hash and
-sample count are written into the quantized artifact's manifest). The server is started with
-`--served-model-name <artifact_id>`, so the endpoint itself identifies the artifact it serves and the
-evaluation/benchmark reports record whether that matched (`identity_verified`).
-
-The benchmark distinguishes model-load time (from `serve_status.json`, measured by the serve script),
-request latency and time-to-first-token (streaming; p50/p90/p95/p99), aggregate requests/s and output
-tokens/s at the given concurrency, prompt/output token lengths (from `usage`), and GPU memory
-(`nvidia-smi`, before/after). Anything that cannot be measured is reported as `null` with a note.
-
-`scripts/quantize_gguf.py` (llama.cpp GGUF) is retained for CPU/Ollama deployments but is outside the
-gated path and has not been exercised.
-
-### 6. Release gate and promotion
-
+### 5. Release Gate, Atomic Promotion & Rollback
 ```bash
 python -m qlora_vllm.release_gate --policy configs/release_policy.yaml \
     --candidate reports/quantized/results.json --candidate-dir artifacts/quantized-w4a16-full \
     --finetuned reports/finetuned/results.json --bench reports/bench.json \
-    [--baseline deploy/approved/current/release/results.json] --out reports/release_decision.json --verify-weights
-echo $?    # 0 = PASS, 1 = FAIL
+    [--baseline deploy/approved/current/release/results.json] \
+    --out reports/release_decision.json --verify-weights
+
 python -m qlora_vllm.promote --decision reports/release_decision.json \
     --candidate-dir artifacts/quantized-w4a16-full --approved-dir deploy/approved
+
 python -m qlora_vllm.promote --rollback --approved-dir deploy/approved
 scripts/serve_vllm.sh start deploy/approved/current 8000
 ```
 
-Checks (see `configs/release_policy.yaml`, calibrated on the measured full run — the comments in the
-file explain each threshold; the original illustrative policy is `tests/fixtures/example_release_policy.yaml`): minimum F1/EM; max F1/EM regression vs the approved baseline;
-max F1/EM degradation of the quantized candidate vs the unquantized fine-tuned model; max empty-response
-and error rates; benchmark p95 latency, p95 TTFT, output tokens/s, request count and error rate (when
-`performance.required`). Evidence checks fail closed: missing/malformed reports, reports older than
-`max_report_age_hours` or older than the artifact they describe, a candidate report or benchmark whose
-artifact id ≠ the candidate manifest (or whose endpoint identity was not verified), a fine-tuned report
-that is not the candidate's recorded parent, reports on different test files or eval configs, and
-weights on disk that no longer hash to their manifest (`--verify-weights`).
+---
 
-`reports/release_decision.json` records PASS/FAIL, every check with observed value, threshold and
-reason, candidate identity (artifact id, kind, parent), dataset hash, eval config and report references.
-`promote` requires a PASS decision younger than 72 h whose artifact id matches the re-hashed candidate,
-copies the artifact and its evidence to `deploy/approved/current/`, keeps the previous approval under
-`previous-<timestamp>/` (default: 2 kept) and logs to `history.json`. A candidate server may run for
-evaluation at any time; only `promote` touches the approved slot.
+## Deploying the Approved Artifact
 
-## Tests and CI
-
-`pytest -q` runs 37 CPU tests: data validation and rejection accounting, Unicode-safe normalization,
-exact/near dedup, grouped-split determinism and leakage checks, official-dev-as-test handling, loss
-masking and truncation policy on a tiny ChatML tokenizer, metrics and bootstrap, artifact hashing and
-tamper detection, precision selection (CPU/T4/A100), and a real `train.py → --resume → merge → evaluate
-→ compare` run on a tiny random Qwen2 model, plus the endpoint evaluator, streaming benchmark parser and API
-smoke test against a mock OpenAI-compatible server. The release-gate suite proves a consistent candidate passes
-and that quality floors, baseline regressions, quantization degradation, empty/error rates, missing or
-malformed evidence, stale reports, mismatched artifacts/lineage/test sets, failed benchmarks and
-tampered weights are rejected, and that promotion/rollback behave.
-
-Fixtures (`tests/fixtures/squad_mini.json`, the tiny model in `tests/conftest.py`, and the invented
-reports in `tests/test_release_gate.py`) are labelled synthetic. **They are not GPU validation and not
-release evidence.** `.github/workflows/ci.yml` runs lint + tests on a CPU runner;
-`.github/workflows/gpu-pipeline.yml` is a manual job for a self-hosted GPU runner.
-
-## Reproducibility
-
-Pinned: dataset Hub revision, model Hub revision, package versions (`requirements-*.txt`; recorded again
-in every manifest/report), seeds for splitting, calibration sampling, training and bootstrap. Dataset
-identity = `manifest.json → dataset_hash` (sha256 over the split files); model identity = artifact ids;
-evaluation identity = `eval_config_hash`. CUDA kernels (bitsandbytes, vLLM) are not bit-deterministic
-across hardware, so reruns reproduce the *procedure* and should match within bootstrap CIs, not to the bit.
-
-## Measured results
-
-### Smoke run — Colab, Tesla T4 (15 GB), 2026-10-31
-
-Pipeline validation only (`--profile smoke`: 256 train / 64 validation / 64 test / 32 calibration,
-`max_steps: 20`, effective batch 4). Environment: torch 2.13.0 (cu129 wheels), transformers 5.19.0,
-peft 0.21.2, bitsandbytes 0.50.2, llmcompressor 0.15.0, vllm 0.32.0; dataset hash `53f7cd97…`.
-Note: this run trained and merged in **BF16** because of a detection bug (`torch.cuda.is_bf16_supported()`
-reports emulated BF16 on Turing); it is fixed in `hardware.py` (compute capability ≥ 8.0 required), so
-later runs use FP16 on a T4 as intended.
-
-| variant | backend | EM | F1 | empty | errors | artifact |
-|---|---|---|---|---|---|---|
-| base Qwen2.5-1.5B-Instruct | HF | 0.6875 | 0.7529 | 0 | 0 | `884234f9…` |
-| fine-tuned (merged) | HF | 0.8125 | 0.8641 | 0 | 0 | `b5d6ecf3…` |
-| quantized W4A16 | vLLM | 0.7344 | 0.8523 | 0 | 0 | `ff473c1c…` |
-
-Paired bootstrap (n = 64, 10,000 resamples, 95% CI): fine-tuned − base EM **+0.125** [+0.047, +0.219],
-F1 **+0.111** [+0.047, +0.187]; quantized − fine-tuned EM −0.078 [−0.188, +0.016], F1 −0.012
-[−0.067, +0.047].
-
-Training: 174 s for 20 steps (train loss 0.35, eval loss 0.26). Quantization: 79 s. vLLM start to
-`/health`: 168 s. Endpoint benchmark (32 requests, concurrency 4, 8 warm-up, max 48 tokens):
-p50/p95/p99 latency 0.073/0.227/0.348 s, TTFT p50/p95 0.044/0.060 s, 41.2 req/s, 272.7 output tok/s.
-
-Release gate with the shipped example policy: **FAIL** on one check — `exact_match_quantization_degradation`
-(observed 0.078 > 0.03); all 20 other checks passed, including artifact identity, lineage, freshness,
-comparability and every benchmark limit. On 64 examples a 0.078 EM gap is five questions and its CI
-spans zero, so this is the example threshold meeting a tiny sample, not evidence of real degradation.
-Promotion was correctly blocked.
-
-### Full run — Colab, Tesla T4 (15 GB), 2026-10-31
-
-Completed the full profile: **20,000 train / 1,000 validation / 1,000 test / 256 calibration**,
-2 epochs (2,500 optimizer steps), NF4 QLoRA with FP16 compute. After earlier runtime interruptions,
-the final session resumed from `checkpoint-2250` (epoch 1.8) and reached step 2,500 / epoch 2.0.
-No training or validation examples were dropped for length. The resumed training invocation reported
-1,597 s, including evaluation; this is **not** the total training time across sessions.
-
-| variant | backend | EM | F1 | empty | errors | artifact id (prefix) |
-|---|---|---|---|---|---|---|
-| base Qwen2.5-1.5B-Instruct | HF | 0.7010 | 0.8059 | 0 | 0 | `884234f92902` |
-| fine-tuned (merged) | HF | 0.8440 | 0.9191 | 0 | 0 | `814ca85ec752` |
-| quantized W4A16 | vLLM | 0.8340 | 0.9134 | 0 | 0 | `69c8ef53799b` |
-
-Same test-file SHA-256 prefix `0082f81f8031` and eval-config prefix `d604cdf59b1f` for all variants.
-Paired bootstrap (1,000 examples, 10,000 resamples, 95% CI; differences in score units):
-
-| comparison | EM difference [95% CI] | F1 difference [95% CI] |
-|---|---|---|
-| fine-tuned − base | +0.1430 [+0.1140, +0.1730] | +0.1132 [+0.0909, +0.1358] |
-| quantized − fine-tuned | −0.0100 [−0.0220, +0.0020] | −0.0057 [−0.0148, +0.0033] |
-
-Quantization took 201 s; vLLM became healthy after 170.2 s and passed the API smoke check.
-Streaming benchmark: **128 completed / 0 failed**, concurrency 4, 8 warm-up requests, max 48 output tokens:
-
-| measurement | full-run result |
-|---|---|
-| aggregate throughput | 40.06 requests/s; 254.15 output tokens/s |
-| request latency p50 / p95 / p99 | 0.0794 / 0.2246 / 0.2927 s |
-| time to first token p50 / p95 / p99 | 0.0433 / 0.0807 / 0.1045 s |
-
-The original illustrative release policy returned **PASS (0 failed checks)** and promoted candidate
-`69c8ef53799b06c76ae18ba84c6f3a1f54098d0db43633e87ed09c84a5423709` to the local
-`deploy/approved/current` slot. Baseline checks were skipped because no approved baseline was supplied,
-as permitted for a first release. This does not establish regression performance against a prior release. The evaluation server was stopped after benchmarking.
-
-The final output reported **pipeline exit code 0** and **Final Drive backup complete** under
-`MyDrive/qlora-vllm-finetuning-runs/full-resume-20261031T120211Z`.
-See the [committed evidence and provenance](evidence/full-20261031/). Model weights and checkpoint
-state remain outside Git. Allocator OOM warnings occurred during resumed training, but execution
-continued through evaluation, promotion and the final backup. (Two `CUDACachingAllocator` OOM
-*warnings* at steps 2267 and 2288 of the resumed run; the allocator retried after freeing cache and no
-step failed. Reducing `per_device_train_batch_size` to 2 with `gradient_accumulation_steps: 8` keeps the
-same effective batch with more headroom.)
-
-Training loss fell to 0.078; eval loss reached ~0.20 at epoch 0.6–1.0 and ended at 0.215, i.e. the second
-epoch overfits slightly — a 1-epoch run is a reasonable follow-up experiment.
-
-### Policy calibration
-
-`configs/release_policy.yaml` was calibrated on the full run after the gate above ran (the comments in
-the file give each derivation): quality floors at base + 0.05 (F1 ≥ 0.85, EM ≥ 0.75); regression vs the
-approved baseline ≤ one bootstrap CI half-width at n = 1000 (F1 0.02, EM 0.03); quantization
-degradation ≤ ~2× the measured cost (F1 0.015, EM 0.025); empty/error rates ≤ 1 % / 0.5 %; performance
-limits at ~2× the measured p95 latency and ½ the measured throughput (p95 ≤ 0.5 s, TTFT p95 ≤ 0.2 s,
-≥ 120 output tok/s, ≥ 128 requests); and `allow_missing_baseline: false` now that an approved artifact
-exists. `tests/test_release_gate.py` checks that this policy accepts the measured candidate and rejects
-a base-level model, a 3-point quantization loss and halved throughput. The thresholds are specific to
-this model, dataset and test-set size; re-derive them when any of those change.
-
-## Deploying the approved artifact
-
-Colab runtimes are ephemeral, so the `deploy/approved/current` created by the run no longer exists.
-On the target GPU server (T4 or better, with the `.venv-serve` environment from
-[GPU setup](#gpu-setup-and-execution)):
+Because Colab instances are ephemeral, restore the backed-up artifact (`artifacts/quantized-w4a16-full`, ~1.2 GB) and reports onto the target GPU server (`.venv-serve`), re-run fresh endpoint evaluation and benchmarking (required if reports exceed the 72 h freshness window), re-verify weights, and promote locally:
 
 ```bash
-# 1. restore artifacts/quantized-w4a16-full (~1.2 GB) and reports/full/ from the run's Drive backup
-#    (MyDrive/qlora-vllm-finetuning-runs/full-resume-20261031T120211Z), then re-gate and promote locally:
 python -m qlora_vllm.release_gate --policy configs/release_policy.yaml \
     --candidate reports/full/quantized/results.json --candidate-dir artifacts/quantized-w4a16-full \
     --finetuned reports/full/finetuned/results.json --bench reports/full/bench.json \
     --baseline reports/full/quantized/results.json --out reports/full/release_decision_onprem.json --verify-weights
+
 python -m qlora_vllm.promote --decision reports/full/release_decision_onprem.json \
     --candidate-dir artifacts/quantized-w4a16-full --approved-dir deploy/approved
-# 2. serve it
+
 scripts/serve_vllm.sh start deploy/approved/current 8000
 python scripts/smoke_test_api.py --base-url http://localhost:8000/v1 --candidate-dir deploy/approved/current
 ```
 
-`--verify-weights` re-hashes the restored files, so a corrupted or substituted copy is refused. The
-72-hour freshness window means reports older than that must be regenerated against the running
-endpoint (`evaluate run --backend openai` + `bench`) before the gate passes.
+---
 
-## Known limitations and open steps
+## Testing, CI & Known Limitations
 
-* Full-profile results come from one Colab T4 run spanning runtime interruptions. GPU resume and the
-  FP16 precision fix were exercised; multi-seed and independent repeat runs remain open.
-* No approved baseline was supplied for the first full release, so baseline regression checks were skipped.
-* Benchmark results describe this short-answer QA workload at concurrency 4 on a single T4; they do
-  not establish performance for longer generations, higher concurrency or other hardware.
-* The CPU suite was run on the exact train-environment pins (`torch 2.13.0`, `transformers 5.19.0`,
-  `peft 0.21.2`, `datasets 5.1.0`, `accelerate 1.15.0`) and also on `transformers 5.22.1`.
-* vLLM on a T4 cannot use FlashAttention-2 (Ampere+); it falls back to another attention backend. The
-  `--dtype float16`, `--max-model-len 2048`, `--gpu-memory-utilization 0.85` defaults in
-  `serve_vllm.sh` worked on Colab but are starting points.
-* The quantized candidate is scored through vLLM while base/fine-tuned are scored through
-  `transformers.generate`; see the engine-confound note above for the apples-to-apples variant.
-* Splits use at most `ceil(size / 8)` records per title group so a split spans several articles; the
-  smoke run predates this change and drew its 64 test questions from a single article.
-* Near-duplicate detection is MinHash on word 3-grams; semantically paraphrased questions on different
-  contexts are not detected (and are not leakage in this task, since contexts differ).
-* `quantize_gguf.py` and LoRA-adapter serving in vLLM are not part of the gated path and are unverified.
+* **Automated CPU Suite (37 tests)**: Covers validation/rejection accounting, NFKC normalization, exact/near deduplication, grouped split determinism & leakage checks, ChatML loss masking and length policies, SQuAD metrics and paired bootstrap, artifact hashing/tamper detection, CPU/T4/A100 precision rules, an end-to-end `train.py → --resume → merge → evaluate → compare` run on a tiny synthetic Qwen2 model, mock OpenAI endpoint eval/bench/smoke tools, and comprehensive fail-closed release-gate + promotion/rollback tests.
+* **CI Workflows**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `ruff` and `pytest` on CPU runners; [`.github/workflows/gpu-pipeline.yml`](.github/workflows/gpu-pipeline.yml) provides a manual `workflow_dispatch` runner for self-hosted GPUs.
+* **Known Limitations**:
+  * *Single-run GPU evidence*: Full-profile numbers come from one Colab T4 session with checkpoint resume; multi-seed variance remains unmeasured. Two non-fatal `CUDACachingAllocator` OOM warnings occurred at steps 2267 and 2288 (`per_device_train_batch_size: 2` with `gradient_accumulation_steps: 8` gives identical effective batch size with more VRAM headroom).
+  * *Baseline check in first release*: Initial full release skipped baseline regression checks (`allow_missing_baseline: true` in the illustrative policy) because no prior approved artifact existed.
+  * *Serving & workload bounds*: T4 lacks FlashAttention-2 (Ampere+); vLLM defaults (`--dtype float16`, `--max-model-len 2048`, `--gpu-memory-utilization 0.85`) and benchmarks reflect short-answer extractive QA (`max_tokens=48`, concurrency 4).
+  * *Non-gated paths*: `scripts/quantize_gguf.py` and vLLM LoRA-adapter serving are not part of the gated path and remain unverified.
+  * *Paraphrase dedup*: MinHash detects lexical 3-gram overlap across contexts; semantically paraphrased questions on distinct contexts are not collapsed (and do not constitute context leakage).
 
-## Layout
+---
+
+## Repository Layout
 
 ```text
-configs/            qlora.yaml (full, T4), qlora_smoke.yaml, release_policy.yaml
-scripts/            train.py, merge_adapter.py, quantize_w4a16.py, quantize_gguf.py,
-                    serve_vllm.sh, smoke_test_api.py, run_gpu_pipeline.sh
-src/qlora_vllm/     prepare_data, dataset (masking), config, hardware, artifacts, prompting,
-                    metrics, evaluate, bench, release_gate, promote
-tests/              CPU tests + synthetic fixtures
-evidence/           committed full-run reports and provenance; no model weights
-data/               prepared datasets (gitignored), sample.jsonl
-artifacts/ reports/ deploy/   generated (gitignored)
+configs/                  qlora.yaml (full, T4), qlora_smoke.yaml, release_policy.yaml
+scripts/                  train.py, merge_adapter.py, quantize_w4a16.py, quantize_gguf.py,
+                          serve_vllm.sh, smoke_test_api.py, run_gpu_pipeline.sh
+src/qlora_vllm/           prepare_data, dataset, config, hardware, artifacts, prompting,
+                          metrics, evaluate, bench, release_gate, promote
+tests/                    37 CPU tests + synthetic fixtures (squad_mini.json, example_release_policy.yaml)
+evidence/full-20261031/   committed full-run reports, manifests, SHA256SUMS (no model weights)
+notebooks/                colab_pipeline.ipynb
+data/                     sample.jsonl (prepared splits gitignored)
+artifacts/ reports/ deploy/  generated outputs (gitignored)
 ```
